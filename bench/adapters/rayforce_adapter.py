@@ -59,7 +59,9 @@ def table_to_polars(result):
       ``Vector([-2**63, 0], I64)`` and ``Vector([None, 0], I64)`` export the
       same buffer). So INT64_MIN slots are only *candidates*: each candidate
       is nulled only if the engine reports it invalid (``col[i] is
-      rayforce.Null``). Without validity metadata (no ``__getitem__`` or no
+      rayforce.Null``). In 2.4.0 a null in the same vector makes the engine
+      report a genuine minimum as null too. Without validity metadata
+      (no ``__getitem__`` or no
       importable ``rayforce.Null``) the raw bits are preserved.
     - Non-native byte order is normalised to native before handing the
       buffer to polars (polars 1.0 rejects big-endian arrays).

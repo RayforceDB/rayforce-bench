@@ -71,7 +71,9 @@ Requires `rayforce-py>=2.4.0` — the version the adapter is tested against
 to work. `make check` materialises results per column via `to_numpy()`:
 F64 typed nulls arrive as NaN (folded to null by `check.py`), I64 typed
 nulls are converted to polars nulls (an INT64_MIN slot is nulled only if
-the engine reports it as `Null`; a genuine `-2**63` is kept), and a wrapper without `to_numpy`/
+the engine reports it as `Null`). In rayforce-py 2.4.0, a vector containing
+a null also reports any genuine `-2**63` in that vector as null. The adapter
+cannot recover that distinction. A wrapper without `to_numpy`/
 `to_list` fails with an explicit version error.
 
 Small offline regression tests for this path (q6, q9, join_left nulls,
