@@ -14,6 +14,59 @@ import sys
 from .base import Adapter, BenchmarkResult
 
 
+# Minimum rayforce-py this adapter is tested against (see requirements.txt).
+# 2.4.0 is the version verified to provide Column.std / pearson_corr / top,
+# Table.ungroup and Vector.to_numpy; earlier releases were not bisected.
+RAYFORCE_PY_MIN = "2.4.0"
+
+
+def table_to_polars(result):
+    """Materialise a rayforce result Table as a polars DataFrame.
+
+    Uses per-column ``Vector.to_numpy()`` (raw-buffer export), which yields
+    uniformly typed arrays:
+
+    - F64 typed nulls (``0Nf`` — std-of-1, pearson n<2, unmatched left-join
+      ``v2``) arrive as NaN; check.py's ``_canonicalize`` folds NaN→null.
+      A genuine ``0.0`` stays ``0.0``.
+    - I64 typed nulls (``0Nj``) arrive as the INT64_MIN sentinel; they are
+      converted to real polars nulls here (``Vector.to_list()`` reports the
+      same slots as ``Null``), since ``_canonicalize`` only cleans floats.
+    - Non-native byte order is normalised to native before handing the
+      buffer to polars (polars 1.0 rejects big-endian arrays).
+
+    Columns without ``to_numpy`` fall back to ``to_list()``. Anything else
+    means the installed rayforce-py predates the tested floor; raise
+    instead of building polars ``Object`` columns that later fail IPC.
+    """
+    import numpy as np
+    import polars as pl
+
+    names = [c.value if hasattr(c, "value") else str(c)
+             for c in result.columns()]
+    series = []
+    for name, col in zip(names, result.values()):
+        if hasattr(col, "to_numpy"):
+            arr = np.asarray(col.to_numpy())
+            if arr.dtype.byteorder not in ("=", "|"):
+                arr = arr.astype(arr.dtype.newbyteorder("="))
+            s = pl.Series(name, arr)
+            if arr.dtype == np.int64:
+                null_idx = np.flatnonzero(arr == np.iinfo(np.int64).min)
+                if null_idx.size:
+                    s = s.scatter(null_idx, None)
+        elif hasattr(col, "to_list"):
+            s = pl.Series(name, col.to_list())
+        else:
+            raise RuntimeError(
+                f"rayforce result column {name!r} ({type(col).__name__}) has "
+                f"neither to_numpy() nor to_list(); this adapter requires "
+                f"rayforce-py>={RAYFORCE_PY_MIN}"
+            )
+        series.append(s)
+    return pl.DataFrame(series)
+
+
 class RayforceAdapter(Adapter):
     """Benchmark adapter for rayforce native core.
 
@@ -531,7 +584,7 @@ class RayforceAdapter(Adapter):
                                   v3=C("v3").sum()).by("id6").execute()
             elif op == "groupby_q6":
                 # std-of-1 yields the engine's typed null (0Nf); the
-                # per-column to_numpy() materialisation below surfaces it
+                # per-column to_numpy() in table_to_polars() surfaces it
                 # as NaN directly, so no _cnt reconstruction is needed.
                 result = t.select(v3_median=C("v3").median(),
                                   v3_std=C("v3").std()
@@ -556,7 +609,7 @@ class RayforceAdapter(Adapter):
                 # Two-stage to keep OP_PEARSON_CORR at the top of the
                 # first select (see run_groupby_q9 docstring). pearson is
                 # undefined for n<2 → engine emits typed-null F64, which
-                # to_numpy() below surfaces as NaN directly (no _cnt mask).
+                # to_numpy() in table_to_polars() surfaces as NaN (no _cnt mask).
                 agg = t.select(r=C("v1").pearson_corr(C("v2"))
                                ).by("id2", "id4").execute()
                 result = agg.select("id2", "id4",
@@ -575,28 +628,7 @@ class RayforceAdapter(Adapter):
 
         if result is None:
             return pl.DataFrame()
-        # Materialise per-column via to_numpy(): the raw-buffer export
-        # yields uniform typed arrays with the engine's typed nulls (0Nf)
-        # surfaced as NaN. That removes the whole class of wrapper
-        # workarounds the old to_dict()/.to_python() path needed:
-        #   - no per-element unwrap (no mixed plain-float/boxed-scalar),
-        #   - no q6 _cnt mask (std-of-1 0Nf → NaN directly),
-        #   - no q9 _cnt mask (pearson n<2 0Nf → NaN directly),
-        #   - no join_left anti-match (unmatched v2 0Nf → NaN directly).
-        # LIST/symbol columns fall back to to_list(). check.py's
-        # canonicalize folds NaN→null before comparing.
-        names = [c.value if hasattr(c, "value") else str(c)
-                 for c in result.columns()]
-        d = {}
-        for name, col in zip(names, result.values()):
-            if hasattr(col, "to_numpy"):
-                d[name] = col.to_numpy()
-            elif hasattr(col, "to_list"):
-                d[name] = col.to_list()
-            else:
-                d[name] = list(col)
-
-        return pl.from_dict(d)
+        return table_to_polars(result)
 
     def close(self) -> None:
         self._table_names.clear()

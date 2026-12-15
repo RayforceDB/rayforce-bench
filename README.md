@@ -65,6 +65,22 @@ Default `make bench` runs the embedded engines (no Docker required):
 Uses the `rayforce-py` PyPI package (`pip install rayforce-py`). Same
 Python entry point as every other adapter — fair, symmetric timing.
 
+Requires `rayforce-py>=2.4.0` — the version the adapter is tested against
+(it needs `Column.std`/`pearson_corr`/`top`, `Table.ungroup` and
+`Vector.to_numpy`). Older releases were not bisected; 0.5.4 is known not
+to work. `make check` materialises results per column via `to_numpy()`:
+F64 typed nulls arrive as NaN (folded to null by `check.py`), I64 typed
+nulls are converted to polars nulls, and a wrapper without `to_numpy`/
+`to_list` fails with an explicit version error.
+
+Small offline regression tests for this path (q6, q9, join_left nulls,
+dtype/byte-order handling) live in `tests/` and use tiny CSV fixtures:
+
+```bash
+pip install "rayforce-py>=2.4.0" polars numpy pyarrow pytest
+python -m pytest tests/
+```
+
 ## Benchmarks
 
 Based on [H2O.ai db-benchmark](https://h2oai.github.io/db-benchmark/):
@@ -286,6 +302,7 @@ rayforce-bench/
 │   ├── data.json                # H2O run JSON
 │   ├── scaling_data.json        # Scaling sweep JSON
 │   └── sort_data.json           # Sort grid JSON
+├── tests/                       # Offline regression tests + tiny CSV fixtures
 ├── Makefile
 ├── requirements.txt
 ├── README.md

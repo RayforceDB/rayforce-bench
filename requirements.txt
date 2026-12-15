@@ -13,7 +13,7 @@ chdb>=2.0.0
 datafusion>=40.0.0
 
 # Rayforce
-rayforce-py>=0.5.4
+rayforce-py>=2.4.0  # tested floor (std/pearson_corr/top, ungroup, Vector.to_numpy); older releases not bisected
 
 # Database clients (for QuestDB/TimescaleDB)
 psycopg[binary]>=3.1.0
