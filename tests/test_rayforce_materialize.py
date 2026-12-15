@@ -75,11 +75,78 @@ class _FakeTable:
         return list(self._cols.values())
 
 
-def test_i64_null_sentinel_becomes_null_and_extremes_survive():
-    arr = np.array([I64_MAX, I64_MIN + 1, I64_MIN, 0], dtype=np.int64)
-    df = table_to_polars(_FakeTable({"v": _NumpyCol(arr)}))
+class _ValidityCol(_NumpyCol):
+    """Numpy export plus per-element access reporting engine nulls."""
+
+    def __init__(self, arr, null_pos, null):
+        super().__init__(arr)
+        self._null_pos = set(null_pos)
+        self._null = null
+        self.queried = []
+
+    def __getitem__(self, i):
+        assert type(i) is int  # adapter must pass plain ints
+        self.queried.append(i)
+        return self._null if i in self._null_pos else int(self._arr[i])
+
+
+_FAKE_NULL = object()
+
+
+@pytest.fixture
+def fake_null(monkeypatch):
+    import bench.adapters.rayforce_adapter as mod
+    monkeypatch.setattr(mod, "_engine_null", lambda: _FAKE_NULL)
+    return _FAKE_NULL
+
+
+@pytest.mark.parametrize("dtype", ["<i8", ">i8"])
+def test_i64_validity_nulls_only_flagged_sentinels(fake_null, dtype):
+    arr = np.array([I64_MAX, I64_MIN, I64_MIN + 1, I64_MIN, 0], dtype=dtype)
+    col = _ValidityCol(arr, null_pos=[3], null=fake_null)
+    df = table_to_polars(_FakeTable({"v": col}))
     assert df.schema["v"] == pl.Int64
-    assert df["v"].to_list() == [int(I64_MAX), int(I64_MIN) + 1, None, 0]
+    # slot 1: real INT64_MIN value (valid) kept; slot 3: engine null.
+    assert df["v"].to_list() == [int(I64_MAX), int(I64_MIN),
+                                 int(I64_MIN) + 1, None, 0]
+    assert col.queried == [1, 3]  # only sentinel candidates are inspected
+
+
+@pytest.mark.parametrize("dtype", ["<i8", ">i8"])
+def test_i64_valid_sentinel_never_nulled(fake_null, dtype):
+    arr = np.array([I64_MIN, 0], dtype=dtype)
+    col = _ValidityCol(arr, null_pos=[], null=fake_null)
+    df = table_to_polars(_FakeTable({"v": col}))
+    assert df["v"].null_count() == 0
+    assert df["v"].to_list() == [int(I64_MIN), 0]
+
+
+@pytest.mark.parametrize("dtype", ["<i8", ">i8"])
+def test_i64_without_validity_metadata_preserves_bits(dtype):
+    # _NumpyCol has no __getitem__: no way to tell null from INT64_MIN.
+    arr = np.array([5, I64_MIN], dtype=dtype)
+    df = table_to_polars(_FakeTable({"v": _NumpyCol(arr)}))
+    assert df["v"].to_list() == [5, int(I64_MIN)]
+
+
+def test_i64_without_importable_engine_null_preserves_bits(monkeypatch):
+    import bench.adapters.rayforce_adapter as mod
+    monkeypatch.setattr(mod, "_engine_null", lambda: None)
+    col = _ValidityCol(np.array([I64_MIN, 1]), null_pos=[0], null=object())
+    df = table_to_polars(_FakeTable({"v": col}))
+    assert df["v"].to_list() == [int(I64_MIN), 1]
+    assert col.queried == []
+
+
+def test_compare_distinguishes_i64_null_from_int64_min():
+    """Negative control: check.py must not equate INT64_MIN with null."""
+    with_min = pl.DataFrame({"k": [1, 2], "v": [int(I64_MIN), 0]})
+    with_null = pl.DataFrame({"k": [1, 2], "v": [None, 0]},
+                             schema={"k": pl.Int64, "v": pl.Int64})
+    assert _compare(with_min, with_null) is not None
+    assert _compare(with_null, with_min) is not None
+    assert _compare(with_min, with_min.clone()) is None
+    assert _compare(with_null, with_null.clone()) is None
 
 
 def test_i64_without_sentinel_is_untouched():
@@ -109,12 +176,6 @@ def test_non_native_byte_order_normalised(dtype):
     df = table_to_polars(_FakeTable({"v": _NumpyCol(arr)}))
     assert df["v"].to_list() == src
     assert df.schema["v"] in (pl.Int64, pl.Float64)
-
-
-def test_big_endian_i64_sentinel_still_nulled():
-    arr = np.array([5, I64_MIN], dtype=">i8")
-    df = table_to_polars(_FakeTable({"v": _NumpyCol(arr)}))
-    assert df["v"].to_list() == [5, None]
 
 
 def test_string_and_list_columns():
@@ -244,3 +305,44 @@ def test_check_worker_ipc_roundtrip(op):
     import io
     got = pl.read_ipc(io.BytesIO(proc.stdout))
     assert _compare(_materialize("polars", op), got) is None
+
+
+def _rf_i64_vector(items):
+    return rayforce.Vector(items=items, ray_type=rayforce.I64)
+
+
+@pytestmark_engine
+def test_real_i64_vectors_share_bytes_but_differ_in_validity():
+    """Engine fact the adapter relies on: same buffer, different validity."""
+    real_min = _rf_i64_vector([-2**63, 0])
+    null_vec = _rf_i64_vector([None, 0])
+    a, b = np.asarray(real_min.to_numpy()), np.asarray(null_vec.to_numpy())
+    assert a.dtype == b.dtype == np.int64
+    assert a.tobytes() == b.tobytes()
+    assert real_min[0] is not rayforce.Null
+    assert null_vec[0] is rayforce.Null
+
+
+@pytestmark_engine
+def test_real_i64_min_value_is_preserved():
+    df = table_to_polars(_FakeTable({"v": _rf_i64_vector([-2**63, 0])}))
+    assert df.schema["v"] == pl.Int64
+    assert df["v"].to_list() == [-2**63, 0]
+    assert df["v"].null_count() == 0
+
+
+@pytestmark_engine
+def test_real_i64_null_becomes_polars_null():
+    df = table_to_polars(_FakeTable({"v": _rf_i64_vector([None, 0])}))
+    assert df.schema["v"] == pl.Int64
+    assert df["v"].to_list() == [None, 0]
+
+
+@pytestmark_engine
+def test_real_i64_min_and_null_compare_unequal():
+    got_min = table_to_polars(_FakeTable({"v": _rf_i64_vector([-2**63, 0])}))
+    got_null = table_to_polars(_FakeTable({"v": _rf_i64_vector([None, 0])}))
+    assert _compare(got_min, got_null) is not None
+    assert _compare(pl.DataFrame({"v": [-2**63, 0]}), got_min) is None
+    assert _compare(pl.DataFrame({"v": [None, 0]},
+                                 schema={"v": pl.Int64}), got_null) is None
