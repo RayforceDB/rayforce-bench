@@ -20,6 +20,31 @@ from .base import Adapter, BenchmarkResult
 RAYFORCE_PY_MIN = "2.4.0"
 
 
+def _engine_null():
+    """Return the engine's typed-null singleton, or None if unavailable."""
+    try:
+        from rayforce import Null
+    except ImportError:
+        return None
+    return Null
+
+
+def _engine_null_positions(col, candidates):
+    """Subset of ``candidates`` (INT64_MIN slots) the engine marks as null.
+
+    Only the candidate positions are queried, so the common no-sentinel
+    path stays fully vectorised. Returns an empty array (bits preserved)
+    when the column exposes no per-element validity.
+    """
+    import numpy as np
+
+    null = _engine_null()
+    if null is None or not hasattr(col, "__getitem__"):
+        return candidates[:0]
+    return np.asarray([i for i in candidates if col[int(i)] is null],
+                      dtype=np.int64)
+
+
 def table_to_polars(result):
     """Materialise a rayforce result Table as a polars DataFrame.
 
@@ -29,9 +54,15 @@ def table_to_polars(result):
     - F64 typed nulls (``0Nf`` — std-of-1, pearson n<2, unmatched left-join
       ``v2``) arrive as NaN; check.py's ``_canonicalize`` folds NaN→null.
       A genuine ``0.0`` stays ``0.0``.
-    - I64 typed nulls (``0Nj``) arrive as the INT64_MIN sentinel; they are
-      converted to real polars nulls here (``Vector.to_list()`` reports the
-      same slots as ``Null``), since ``_canonicalize`` only cleans floats.
+    - I64 typed nulls (``0Nj``) arrive as INT64_MIN, but INT64_MIN is also a
+      legitimate stored value with identical bytes (rayforce-py 2.4.0:
+      ``Vector([-2**63, 0], I64)`` and ``Vector([None, 0], I64)`` export the
+      same buffer). So INT64_MIN slots are only *candidates*: each candidate
+      is nulled only if the engine reports it invalid (``col[i] is
+      rayforce.Null``). In 2.4.0 a null in the same vector makes the engine
+      report a genuine minimum as null too. Without validity metadata
+      (no ``__getitem__`` or no
+      importable ``rayforce.Null``) the raw bits are preserved.
     - Non-native byte order is normalised to native before handing the
       buffer to polars (polars 1.0 rejects big-endian arrays).
 
@@ -52,9 +83,11 @@ def table_to_polars(result):
                 arr = arr.astype(arr.dtype.newbyteorder("="))
             s = pl.Series(name, arr)
             if arr.dtype == np.int64:
-                null_idx = np.flatnonzero(arr == np.iinfo(np.int64).min)
-                if null_idx.size:
-                    s = s.scatter(null_idx, None)
+                cand = np.flatnonzero(arr == np.iinfo(np.int64).min)
+                if cand.size:
+                    null_idx = _engine_null_positions(col, cand)
+                    if null_idx.size:
+                        s = s.scatter(null_idx, None)
         elif hasattr(col, "to_list"):
             s = pl.Series(name, col.to_list())
         else:
