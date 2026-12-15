@@ -19,3 +19,7 @@ dev = [
 
 [project.scripts]
 run-bench = "run_bench:main"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
